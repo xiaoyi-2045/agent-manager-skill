@@ -416,6 +416,13 @@ heartbeat:
   max_runtime: 5m
   session_mode: auto     # restore | auto | fresh
   mode: normal           # normal (use `timer` for delayed rescue; `full_speed` is legacy)
+  context_guard:
+    enabled: true
+    source: llama_server_tmux
+    tmux_target: llama-server
+    ctx_size: 65536
+    reserve_tokens: 4096
+    capture_lines: 900
   enabled: true
 ---
 ```
@@ -429,9 +436,17 @@ heartbeat:
 | `session_mode` | string | | Session policy: `restore` (default), `auto` (rollover when context <25%), `fresh` (always rollover after handoff) |
 | `mode` | string | | Heartbeat trigger mode. `normal` is the only active path. `full_speed` is a deprecated compatibility value that only preserves legacy Codex hook cleanup/readback during `start`; timer-driven follow-up is the supported replacement. |
 | `auto_starvation_skip_threshold` | int | | `auto` mode only. Default `3`; set `0` to disable the forced-dispatch starvation bypass after consecutive preflight skips |
+| `context_guard.enabled` | bool | | Default: `true` when `context_guard` is present |
+| `context_guard.source` | string | | Context usage source. Supported: `llama_server_tmux` |
+| `context_guard.tmux_target` | string | | tmux target for the local `llama-server` pane/session to inspect |
+| `context_guard.ctx_size` | int | | Optional context window override used when computing remaining context |
+| `context_guard.reserve_tokens` | int | | Tokens to reserve before auto rollover. Default: `4096` |
+| `context_guard.capture_lines` | int | | Number of tmux lines to scan from the context source. Default: `900` |
 | `enabled` | bool | | Default: `true` |
 
 `full_speed` should now be treated as a legacy compatibility marker, not a canonical execution path. If an older Codex Stop hook is still present, `start` will clean it up; new delayed follow-up / rescue flows should use `timer`.
+
+`context_guard` is useful for local model launchers whose TUI does not print a `% context left` marker. With `source: llama_server_tmux`, heartbeat auto rollover scans recent `llama-server` logs for `new prompt, n_ctx_slot = ..., task.n_tokens = ...` and computes remaining context after `reserve_tokens`. Context-limit API errors are treated as `0%` context left.
 
 ### Heartbeat vs Schedules
 

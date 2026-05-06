@@ -724,6 +724,8 @@ _HEARTBEAT_PENDING_RESCUE_MIN_DELAY_SECONDS = 5
 _FULL_SPEED_HEARTBEAT_DELAY_SECONDS = 5
 _FULL_SPEED_STOP_HOOK_STATUS_MESSAGE = "agent-manager full-speed heartbeat hook"
 _FULL_SPEED_STOP_HOOK_SKIP_TTL_SECONDS = 180
+_CONTEXT_GUARD_DEFAULT_CAPTURE_LINES = 900
+_CONTEXT_GUARD_DEFAULT_RESERVE_TOKENS = 4096
 
 
 def _normalize_heartbeat_session_mode(value: object) -> str:
@@ -988,11 +990,161 @@ def _extract_context_left_percent(output: str, *, launcher: str) -> Optional[int
     return None
 
 
-def _detect_agent_context_left_percent(agent_id: str, *, launcher: str) -> Optional[int]:
-    output = capture_output(agent_id, lines=220)
+def _context_guard_enabled(context_guard: object) -> bool:
+    if not isinstance(context_guard, dict):
+        return False
+    return bool(context_guard.get('enabled', True))
+
+
+def _safe_positive_int(value: object, default: Optional[int] = None) -> Optional[int]:
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except Exception:
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _has_context_limit_error(output: str) -> bool:
+    if not output:
+        return False
+    for line in str(output or '').splitlines()[-80:]:
+        lowered = line.lower()
+        if not any(marker in lowered for marker in ('api error', 'error:', 'invalid_request_error', 'exceeds')):
+            continue
+        if re.search(r'\b(exceeds?|exceeded|overflow)\b.*\b(context|ctx)\b', lowered):
+            return True
+        if re.search(r'\b(context|ctx)\b.*\b(exceeds?|exceeded|overflow)\b', lowered):
+            return True
+    return False
+
+
+def _extract_llama_server_context_usage(
+    output: str,
+    *,
+    fallback_ctx_size: Optional[int] = None,
+    reserve_tokens: int = 0,
+) -> Optional[dict]:
     if not output:
         return None
-    return _extract_context_left_percent(output, launcher=launcher)
+
+    reserve = max(0, int(reserve_tokens or 0))
+    if _has_context_limit_error(output):
+        ctx_size = fallback_ctx_size if fallback_ctx_size and fallback_ctx_size > 0 else None
+        return {
+            'context_size': ctx_size,
+            'prompt_tokens': None,
+            'reserve_tokens': reserve,
+            'context_left_percent': 0,
+            'reason': 'context_limit_error',
+        }
+
+    text = str(output or '')
+    matches = list(re.finditer(
+        r'new prompt,\s*n_ctx_slot\s*=\s*(\d+).*?task\.n_tokens\s*=\s*(\d+)',
+        text,
+        re.IGNORECASE | re.DOTALL,
+    ))
+    if not matches:
+        return None
+
+    match = matches[-1]
+    try:
+        ctx_size = int(match.group(1))
+        prompt_tokens = int(match.group(2))
+    except Exception:
+        return None
+
+    if fallback_ctx_size and fallback_ctx_size > 0:
+        ctx_size = fallback_ctx_size
+    if ctx_size <= 0 or prompt_tokens < 0:
+        return None
+
+    effective_tokens = prompt_tokens + reserve
+    left_tokens = max(0, ctx_size - effective_tokens)
+    context_left_percent = max(0, min(100, int(left_tokens * 100 / ctx_size)))
+    return {
+        'context_size': ctx_size,
+        'prompt_tokens': prompt_tokens,
+        'reserve_tokens': reserve,
+        'effective_tokens': effective_tokens,
+        'context_left_percent': context_left_percent,
+        'reason': 'llama_server_prompt_tokens',
+    }
+
+
+def _capture_context_guard_output(context_guard: dict) -> Optional[str]:
+    target = str(
+        context_guard.get('tmux_target')
+        or context_guard.get('tmux_session')
+        or context_guard.get('session')
+        or ''
+    ).strip()
+    if not target:
+        return None
+
+    lines = _safe_positive_int(
+        context_guard.get('capture_lines'),
+        _CONTEXT_GUARD_DEFAULT_CAPTURE_LINES,
+    ) or _CONTEXT_GUARD_DEFAULT_CAPTURE_LINES
+    try:
+        result = subprocess.run(
+            ['tmux', 'capture-pane', '-t', target, '-p', '-S', f'-{lines}'],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def _detect_context_guard_left_percent(context_guard: object) -> Optional[int]:
+    if not _context_guard_enabled(context_guard):
+        return None
+
+    guard = context_guard if isinstance(context_guard, dict) else {}
+    source = str(guard.get('source') or 'llama_server_tmux').strip().lower()
+    if source not in {'llama_server_tmux', 'llama-server-tmux', 'tmux'}:
+        return None
+
+    output = _capture_context_guard_output(guard)
+    if not output:
+        return None
+
+    fallback_ctx_size = _safe_positive_int(guard.get('ctx_size') or guard.get('context_size'))
+    reserve_tokens = _safe_positive_int(
+        guard.get('reserve_tokens'),
+        _CONTEXT_GUARD_DEFAULT_RESERVE_TOKENS,
+    ) or 0
+    usage = _extract_llama_server_context_usage(
+        output,
+        fallback_ctx_size=fallback_ctx_size,
+        reserve_tokens=reserve_tokens,
+    )
+    if not usage:
+        return None
+    try:
+        return int(usage['context_left_percent'])
+    except Exception:
+        return None
+
+
+def _detect_agent_context_left_percent(
+    agent_id: str,
+    *,
+    launcher: str,
+    context_guard: object = None,
+) -> Optional[int]:
+    output = capture_output(agent_id, lines=220)
+    if output and _has_context_limit_error(output):
+        return 0
+    if output:
+        percent = _extract_context_left_percent(output, launcher=launcher)
+        if percent is not None:
+            return percent
+    return _detect_context_guard_left_percent(context_guard)
 
 
 def _should_rollover_heartbeat_session(
@@ -1970,11 +2122,16 @@ def _maybe_rollover_heartbeat_session(
     timeout_seconds: Optional[int],
     heartbeat_id: str,
     session_mode: str,
+    context_guard: object = None,
 ) -> Optional[Path]:
     if session_mode not in {'auto', 'fresh'}:
         return None
 
-    context_left_percent = _detect_agent_context_left_percent(agent_id, launcher=launcher)
+    context_left_percent = _detect_agent_context_left_percent(
+        agent_id,
+        launcher=launcher,
+        context_guard=context_guard,
+    )
     if context_left_percent is not None:
         print(f"   Context left: {context_left_percent}%")
     elif session_mode == 'auto':
@@ -2514,7 +2671,12 @@ def cmd_heartbeat_run(args):
     repo_root = get_repo_root()
     launcher = resolve_launcher_command(agent_config.get('launcher', ''))
     is_codex = 'codex' in launcher.lower()
-    context_left_percent = _detect_agent_context_left_percent(agent_id, launcher=launcher)
+    context_guard = heartbeat.get('context_guard') if isinstance(heartbeat, dict) else None
+    context_left_percent = _detect_agent_context_left_percent(
+        agent_id,
+        launcher=launcher,
+        context_guard=context_guard,
+    )
 
     session_mode_raw = heartbeat.get('session_mode', 'restore')
     session_mode = _normalize_heartbeat_session_mode(session_mode_raw)
@@ -2639,7 +2801,11 @@ def cmd_heartbeat_run(args):
                         print("⚠️  Pending heartbeat rescue failed; falling back to skip")
                     else:
                         recovery_action = 'auto_pending_rescue'
-                        context_left_percent = _detect_agent_context_left_percent(agent_id, launcher=launcher)
+                        context_left_percent = _detect_agent_context_left_percent(
+                            agent_id,
+                            launcher=launcher,
+                            context_guard=context_guard,
+                        )
                         print("♻️  Pending heartbeat rescue completed; continuing current heartbeat run")
                         preflight_state = 'idle'
                         preflight_reason = 'auto_pending_rescue_completed'
@@ -2725,6 +2891,7 @@ def cmd_heartbeat_run(args):
         timeout_seconds=timeout_seconds,
         heartbeat_id=heartbeat_id,
         session_mode=session_mode,
+        context_guard=context_guard,
     )
 
     heartbeat_message = (

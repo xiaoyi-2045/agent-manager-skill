@@ -54,6 +54,84 @@ class HeartbeatSessionModeTests(unittest.TestCase):
         self.assertEqual(main._extract_context_left_percent(output, launcher='codex'), 18)
         self.assertEqual(main._extract_context_left_percent(output, launcher='unknown-cli'), 18)
 
+    def test_extract_llama_server_context_usage(self):
+        output = (
+            'slot update_slots: id  0 | task 138 | new prompt, '
+            'n_ctx_slot = 65536, n_keep = 0, task.n_tokens = 49152\n'
+        )
+        usage = main._extract_llama_server_context_usage(output, reserve_tokens=4096)
+        self.assertIsNotNone(usage)
+        self.assertEqual(usage['context_size'], 65536)
+        self.assertEqual(usage['prompt_tokens'], 49152)
+        self.assertEqual(usage['reserve_tokens'], 4096)
+        self.assertEqual(usage['context_left_percent'], 18)
+
+    def test_extract_llama_server_context_usage_uses_latest_prompt(self):
+        output = (
+            'slot update_slots: id  0 | task 1 | new prompt, '
+            'n_ctx_slot = 65536, n_keep = 0, task.n_tokens = 20000\n'
+            'slot update_slots: id  0 | task 2 | new prompt, '
+            'n_ctx_slot = 65536, n_keep = 0, task.n_tokens = 50000\n'
+        )
+        usage = main._extract_llama_server_context_usage(output, reserve_tokens=4096)
+        self.assertIsNotNone(usage)
+        self.assertEqual(usage['prompt_tokens'], 50000)
+        self.assertLess(usage['context_left_percent'], main._HEARTBEAT_AUTO_CONTEXT_THRESHOLD)
+
+    def test_extract_llama_server_context_usage_detects_context_error(self):
+        output = 'API Error: 400 request exceeds available context size'
+        usage = main._extract_llama_server_context_usage(output, fallback_ctx_size=65536)
+        self.assertIsNotNone(usage)
+        self.assertEqual(usage['context_size'], 65536)
+        self.assertEqual(usage['context_left_percent'], 0)
+        self.assertEqual(usage['reason'], 'context_limit_error')
+
+    def test_detect_context_guard_left_percent_from_tmux_output(self):
+        output = (
+            'slot update_slots: id  0 | task 138 | new prompt, '
+            'n_ctx_slot = 65536, n_keep = 0, task.n_tokens = 49152\n'
+        )
+        context_guard = {
+            'enabled': True,
+            'source': 'llama_server_tmux',
+            'tmux_target': 'llama-server',
+            'ctx_size': 65536,
+            'reserve_tokens': 4096,
+        }
+        with patch('main._capture_context_guard_output', return_value=output):
+            self.assertEqual(main._detect_context_guard_left_percent(context_guard), 18)
+
+    def test_detect_context_guard_left_percent_ignores_disabled_or_unknown_source(self):
+        with patch('main._capture_context_guard_output') as mock_capture:
+            self.assertIsNone(main._detect_context_guard_left_percent({'enabled': False}))
+            self.assertIsNone(main._detect_context_guard_left_percent({'source': 'unsupported'}))
+        mock_capture.assert_not_called()
+
+    def test_detect_agent_context_left_percent_falls_back_to_context_guard(self):
+        with patch('main.capture_output', return_value='no visible context marker'), \
+                patch('main._detect_context_guard_left_percent', return_value=12):
+            self.assertEqual(
+                main._detect_agent_context_left_percent(
+                    'emp-0001',
+                    launcher='codex',
+                    context_guard={'enabled': True},
+                ),
+                12,
+            )
+
+    def test_detect_agent_context_left_percent_prefers_tui_output(self):
+        with patch('main.capture_output', return_value='73% context left'), \
+                patch('main._detect_context_guard_left_percent') as mock_guard:
+            self.assertEqual(
+                main._detect_agent_context_left_percent(
+                    'emp-0001',
+                    launcher='codex',
+                    context_guard={'enabled': True},
+                ),
+                73,
+            )
+        mock_guard.assert_not_called()
+
     def test_heartbeat_handoff_saved_detection(self):
         temp_root = Path(tempfile.mkdtemp(prefix='hb-handoff-'))
         try:
